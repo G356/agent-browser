@@ -25,8 +25,9 @@ agent-browser read [url]      # Fetch agent-readable text, or read rendered acti
                               # Honors --allowed-domains, --content-boundaries, and --max-output
                               # Invalid --max-output values warn and keep the previous limit
                               # Options: --raw, --require-md, --outline, --llms <index|full>, --filter, --timeout <ms>
-agent-browser back            # Go back
-agent-browser forward         # Go forward
+agent-browser back            # Go back. Refs from a document Chrome restores from its
+                              # back/forward cache stay valid; JSON reports refsValid
+agent-browser forward         # Go forward (same ref rules as back)
 agent-browser reload          # Reload page
 agent-browser pushstate <url> # SPA client-side navigation. Auto-detects
                               # window.next.router.push (triggers RSC fetch on Next.js);
@@ -77,6 +78,8 @@ agent-browser snapshot --delta --full # Force full state and refresh baseline
 Delta history is per tab and option set. Responses are `full`, `unchanged`, or `delta`; URL changes or large deltas return full state. For a delta, apply `changes` (`add`, `remove`, `replace`) to ref metadata. Split the previous tree on newlines, splice `treeChange.lines` at zero-based `startLine`, replacing `deleteCount` lines, then join with newlines. Apply both parts to `baseRevision` before advancing to `revision`; use `--full` if the baseline is unavailable.
 
 A ref is tied to the document it was issued in. After a page load or an iframe navigation or removal (a click, script or redirect), using that ref fails with `Ref @eN is from a document that is no longer loaded`; snapshot again. A snapshot taken while the document is being replaced fails with `The document changed while the snapshot was being captured`; run it again. Refs survive same-document changes such as `pushState` and DOM updates.
+
+`back` and `forward` keep the refs of a document Chrome restores from its back/forward cache, or of a document the step stays in, including refs inside same-origin iframes and cross-origin OOPIFs. Chrome caches up to 6 documents per tab. A restored ref is checked when an action uses it, so a node the page removed or replaced after the restore fails as stale instead of matching by role and name. Any other navigation, including a page sent with `Cache-Control: no-store`, fails with `Ref @eN is from a document that is no longer loaded`.
 
 ## Interactions (use @refs from snapshot)
 
@@ -362,6 +365,8 @@ agent-browser tab close docs             # close by label
 
 Labels are never auto-generated, never rewritten on navigation, and must be unique within a session. A label starts with a letter and contains only letters, digits, `-`, or `_`, and cannot use the reserved `t<N>` or `T<N>` tab-id form. Rejected labels preserve the current tab's refs and selected frame. To interact with another tab, switch to it first: the daemon maintains a single active tab, so refs (`@eN`) belong to the tab that was active when the snapshot ran.
 
+A new tab is followed (becomes the active tab) only when the active tab opens it while an activating command runs: `click`, `dblclick`, `tap`, `press`, `keydown`, `keyup`, mouse press or release, `dispatch`, `eval`, or `find` with `click`. That includes a popup the page opens by itself while one of those commands runs, such as during a slow `eval`, because the browser reports the same opener for both. A tab that appears at any other time, such as a timer popup, ad, or chat widget between commands or during `type`, `fill`, `hover`, `scroll`, or `wait`, or a tab a click opens only after the command has returned, is registered in the background, the session keeps its tab and refs, and the response warns ``New tab t2 opened in the background. Switch to it with `tab t2`.`` Every active tab change, including `tab t2`, clears the previous snapshot's refs, so run `snapshot` again. A change that no tab command asked for, such as following a tab a click opened or returning after the active tab was closed, is named in the warning ``Active tab is now t2. Refs from the previous tab were cleared; run `snapshot`.`` Sessions with `--pin-tab` never follow a discovered tab.
+
 Tabs opened through `tab new` or `click --new-tab` inherit the session's setup before their first document loads: user agent, `set headers`, `set credentials`, origin-scoped `--headers`, init scripts, `route` rules, and emulation overrides (color scheme, timezone, locale, geolocation, offline). Turning offline mode off or setting headers to `{}` restores the default setup for future tabs.
 
 `tab list --json` also reports each tab's CDP `targetId`, accepted anywhere a tab ref is accepted (`tab <targetId>`, `tab close <targetId>`). Target ids stay stable across daemon restarts, unlike `t<N>` ids, which are per-daemon counters. With `--pin-tab` the session is pinned to its bound tab: if that tab is closed, commands fail with a `tab_gone` error instead of falling back to another tab, and `tab new` or `tab list` recover. JSON errors include `code: "tab_gone"` and a recovery object with `data.targetId` plus optional sanitized `data.lastUrl`; batch uses `result` for the same object.
@@ -603,7 +608,6 @@ agent-browser --cdp <url> --cdp-headers '{"Authorization":"Bearer <token>"}' ...
 agent-browser --pin-tab ...           # Pin the session to its bound tab (CDP only; Firefox attach rejects it)
 agent-browser --no-pin-tab ...        # Disable a sticky pin previously enabled with --pin-tab
 agent-browser -p <provider> ...       # Browser provider or configured provider plugin
-agent-browser -p ladybird ...         # Ladybird over WebDriver: CSS selectors, no snapshot refs
 agent-browser --proxy <url> ...       # Use proxy server
 agent-browser --proxy-bypass <hosts>  # Hosts to bypass proxy
 agent-browser --headers <json> ...    # HTTP headers scoped to URL's origin
@@ -629,6 +633,8 @@ agent-browser --help                  # Show help (-h)
 agent-browser --version               # Show version (-V)
 agent-browser <command> --help        # Show detailed help for a command
 ```
+
+Owned Firefox launches are disabled on Windows because its DevTools transport cannot isolate local accounts. Use Chrome on Windows, or launch Firefox on macOS or Linux. Explicit attachment to an externally managed Firefox is unchanged; you must secure its debugging endpoints.
 
 A Firefox agent-browser launches rejects `--auto-connect`, `--provider`, profiles, extensions, `--args`, `--allow-file-access`, `--webgpu`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. An attached Firefox ignores the options that describe a browser agent-browser launches, including extensions and `--webgpu`, and rejects `--pin-tab`, `--allowed-domains`, `--ca-cert`, `--enable`, `--init-script`, and `--capture flow`. Authenticated proxies work through `--proxy` with credentials. Firefox takes `http://`, `socks4://`, and `socks5://` proxies and rejects `https://` proxies instead of connecting to them without TLS.
 
@@ -676,7 +682,7 @@ agent-browser pushstate <url>                       # SPA client-side nav (auto-
 
 ## Accessibility audit
 
-Runs an embedded axe-core audit with no CDN fetch. The vendored engine runs private partial audits through CDP across the page's frame tree and merges serialized results without page messaging, so page CSP does not block it, page-provided `window.axe` values remain intact, and iframe violations retain their frame selector paths. Accessibility audits require a CDP browser and are not available with Safari, iOS, or Ladybird WebDriver sessions. Reports WCAG violations with impact, rule id, fix guidance URL, and failing-node selectors.
+Runs an embedded axe-core audit with no CDN fetch. The vendored engine runs private partial audits through CDP across the page's frame tree and merges serialized results without page messaging, so page CSP does not block it, page-provided `window.axe` values remain intact, and iframe violations retain their frame selector paths. Accessibility audits require a CDP browser. Reports WCAG violations with impact, rule id, fix guidance URL, and failing-node selectors.
 
 ```bash
 agent-browser a11y                                  # Audit the current page

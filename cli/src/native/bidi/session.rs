@@ -43,6 +43,15 @@ const PROMPT_EVENTS: [&str; 2] = [
     "browsingContext.userPromptClosed",
 ];
 
+/// Outcome of draining buffered BiDi lifecycle events.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOutcome {
+    /// True when the active context (tab or frame) changed.
+    pub active_changed: bool,
+    /// True when the active top-level tab changed at least once during the drain.
+    pub active_tab_changed: bool,
+}
+
 /// Desired BiDi data collector scope for a Firefox session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DataCollectorMode {
@@ -219,6 +228,27 @@ async fn check_devtools_peer(rdp: &RdpClient, root: &Value, nonce: &str) -> Resu
                 .to_string(),
         );
     }
+    Ok(())
+}
+
+/// Re-enables DevTools connection prompts and turns off remote debugging for later clients once
+/// the daemon holds its own RDP connection to an owned Firefox process.
+async fn lock_down_devtools(rdp: &RdpClient, root: &Value) -> Result<(), String> {
+    let preferences = root["preferenceActor"]
+        .as_str()
+        .ok_or("Firefox DevTools did not expose the preference actor")?;
+    rdp.request(
+        preferences,
+        "setBoolPref",
+        json!({ "name": "devtools.debugger.prompt-connection", "value": true }),
+    )
+    .await?;
+    rdp.request(
+        preferences,
+        "setBoolPref",
+        json!({ "name": "devtools.debugger.remote-enabled", "value": false }),
+    )
+    .await?;
     Ok(())
 }
 
@@ -422,6 +452,7 @@ impl FirefoxSession {
         let root = rdp.request("root", "getRoot", json!({})).await?;
         if let Some(process) = &process {
             check_devtools_peer(&rdp, &root, &process.nonce).await?;
+            lock_down_devtools(&rdp, &root).await?;
         }
         let accessibility_actor = root["parentAccessibilityActor"]
             .as_str()
@@ -720,7 +751,7 @@ impl FirefoxSession {
     /// Applies buffered BiDi events and returns whether the active context changed.
     #[cfg(test)]
     pub fn drain_events(&mut self, dialog: &mut Option<PendingDialog>) -> bool {
-        self.drain_events_with(dialog, &mut None)
+        self.drain_events_with(dialog, &mut None).active_changed
     }
 
     /// Applies buffered BiDi events, also letting them unblock or retire a held pointer release.
@@ -728,12 +759,13 @@ impl FirefoxSession {
         &mut self,
         dialog: &mut Option<PendingDialog>,
         release: &mut Option<PendingRelease>,
-    ) -> bool {
-        let mut active_changed = false;
+    ) -> DrainOutcome {
+        let mut outcome = DrainOutcome::default();
         while let Ok(e) = self.events.try_recv() {
             let removed = self.contexts.apply(&e);
             forget_release(&removed, release);
-            active_changed |= self.forget(removed, dialog);
+            outcome.active_tab_changed |= removed.active_tab_changed;
+            outcome.active_changed |= self.forget(removed, dialog);
             if matches!(
                 e["method"].as_str(),
                 Some("browsingContext.contextCreated" | "browsingContext.domContentLoaded")
@@ -760,7 +792,7 @@ impl FirefoxSession {
         if self.events.has_lost_events() {
             self.events = self.bidi.subscribe_matching(lifecycle_event);
         }
-        active_changed
+        outcome
     }
 
     pub(super) fn drain_network_events(&mut self) -> Vec<Value> {
@@ -905,7 +937,10 @@ impl FirefoxSession {
         if let Some(contexts) = tree["contexts"].as_array() {
             self.record_context_origins(contexts);
         }
+        let was_following = self.contexts.follow_opened_tabs();
+        self.contexts.set_follow_opened_tabs(false);
         let removed = self.contexts.sync(&tree);
+        self.contexts.set_follow_opened_tabs(was_following);
         if self.contexts.tab_of(&active).is_some() {
             self.contexts.activate(&active);
         }
@@ -1314,6 +1349,10 @@ pub(crate) mod tests {
     /// A BiDi command reply: a `result` payload, a protocol `error`/`message` pair, or no reply.
     pub(crate) enum FakeReply {
         Result(Value),
+        EventsThenResult {
+            events: Vec<Value>,
+            result: Value,
+        },
         Error {
             error: &'static str,
             message: &'static str,
@@ -1399,6 +1438,13 @@ pub(crate) mod tests {
                         message_log.lock().unwrap().push(v.clone());
                         match responder(&v) {
                             FakeReply::Result(result) => {
+                                let reply = json!({"type":"success","id":v["id"],"result":result});
+                                ws.send(Message::Text(reply.to_string())).await.unwrap();
+                            }
+                            FakeReply::EventsThenResult { events, result } => {
+                                for ev in events {
+                                    ws.send(Message::Text(ev.to_string())).await.unwrap();
+                                }
                                 let reply = json!({"type":"success","id":v["id"],"result":result});
                                 ws.send(Message::Text(reply.to_string())).await.unwrap();
                             }
@@ -2130,6 +2176,39 @@ pub(crate) mod tests {
         let rdp = RdpClient::connect_unix(&path).await?;
         let root = rdp.request("root", "getRoot", json!({})).await?;
         check_devtools_peer(&rdp, &root, "right-nonce").await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_down_devtools_re_enables_prompts_and_disables_remote_debugging() {
+        use super::super::firefox_devtools::tests::{get, put};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            put(&mut s, json!({"from": "root"})).await;
+            assert_eq!(get(&mut s).await["type"], "getRoot");
+            put(&mut s, json!({"from": "root", "preferenceActor": "pref1"})).await;
+            for _ in 0..2 {
+                let req = get(&mut s).await;
+                log.lock().unwrap().push(req);
+                put(&mut s, json!({"from": "pref1"})).await;
+            }
+        });
+        let rdp = RdpClient::connect_unix(&path).await.unwrap();
+        let root = rdp.request("root", "getRoot", json!({})).await.unwrap();
+        lock_down_devtools(&rdp, &root).await.unwrap();
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["type"], "setBoolPref");
+        assert_eq!(calls[0]["name"], "devtools.debugger.prompt-connection");
+        assert_eq!(calls[0]["value"], true);
+        assert_eq!(calls[1]["type"], "setBoolPref");
+        assert_eq!(calls[1]["name"], "devtools.debugger.remote-enabled");
+        assert_eq!(calls[1]["value"], false);
     }
 
     #[cfg(unix)]
