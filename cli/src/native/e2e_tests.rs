@@ -6687,6 +6687,276 @@ async fn e2e_wait() {
     assert_success(&resp);
 }
 
+// wait --text and wait --fn read the frame selected with `frame`, and wait
+// resolves snapshot refs, XPath and invalid selectors (#2842, #2405).
+#[tokio::test]
+#[ignore]
+async fn e2e_wait_follows_frame_and_resolves_refs() {
+    let mut state = DaemonState::new();
+
+    assert_success(
+        &execute_command(&json!({ "action": "launch", "headless": true }), &mut state).await,
+    );
+    let html = r#"<button id='outer'>Outer</button><iframe id='fixture' srcdoc="<div id='log' role='log'>Accepted</div><a href='/x'>link</a><script>window.frameReady = true;</script>"></iframe>"#;
+    assert_success(
+        &execute_command(&json!({ "action": "setcontent", "html": html }), &mut state).await,
+    );
+
+    // The frame's document and globals, not the top document.
+    assert_success(
+        &execute_command(
+            &json!({ "action": "frame", "selector": "#fixture" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "action": "wait", "text": "Accepted", "timeout": 2000 }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({
+                "action": "waitforfunction",
+                "expression": "document.querySelector('[role=log]') !== null && window.frameReady === true",
+                "timeout": 2000
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "action": "wait", "selector": "[role=log]", "timeout": 2000 }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "action": "wait", "selector": "xpath=//a[@href]", "state": "attached", "timeout": 2000 }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(&execute_command(&json!({ "action": "mainframe" }), &mut state).await);
+    let snapshot = execute_command(
+        &json!({ "action": "snapshot", "interactive": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&snapshot);
+    let refs = get_data(&snapshot)["refs"]
+        .as_object()
+        .expect("snapshot refs");
+    let reference = format!(
+        "@{}",
+        refs.keys().next().expect("an interactive snapshot ref")
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({ "action": "wait", "selector": reference, "timeout": 2000 }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "action": "wait", "selector": "xpath=//button", "state": "attached", "timeout": 2000 }),
+            &mut state,
+        )
+        .await,
+    );
+
+    // A malformed selector fails at once rather than polling to the timeout.
+    let started = std::time::Instant::now();
+    let resp = execute_command(
+        &json!({ "action": "wait", "selector": "@invalid[", "timeout": 5000 }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Invalid selector"),
+        "{resp}"
+    );
+    assert!(
+        started.elapsed().as_millis() < 3000,
+        "an invalid selector must not poll to the timeout"
+    );
+
+    // An unknown ref fails at once too.
+    let started = std::time::Instant::now();
+    let resp = execute_command(
+        &json!({ "action": "wait", "selector": "@e999", "timeout": 5000 }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(
+        resp["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unknown ref"),
+        "{resp}"
+    );
+    assert!(started.elapsed().as_millis() < 3000, "{resp}");
+
+    // A removed element satisfies `--state detached` for its ref.
+    assert_success(
+        &execute_command(
+            &json!({ "action": "evaluate", "script": "document.getElementById('outer').remove()" }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "action": "wait", "selector": reference, "state": "detached", "timeout": 5000 }),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(&execute_command(&json!({ "action": "close" }), &mut state).await);
+}
+
+// A frame that navigates from the page's own process into its own out-of-process
+// target mid-wait keeps its logical frame id, so the wait re-resolves the session
+// and context hosting it instead of failing on the session it started with (#2842).
+#[tokio::test]
+#[ignore]
+async fn e2e_wait_follows_a_frame_across_a_cross_process_navigation() {
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p2 = l2.local_addr().unwrap().port();
+
+    let s1 = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = l1.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                // The frame's first document is same-process. It then moves the
+                // frame to the other site, which Chrome loads out of process.
+                let body = if request.starts_with("GET /frame") {
+                    format!(
+                        "<!doctype html><body><div id='same'>same</div><script>\
+                         setTimeout(() => {{ location.href = 'http://localhost:{p2}/oopif'; }}, 300);\
+                         </script></body>"
+                    )
+                } else {
+                    format!(
+                        "<!doctype html><iframe id='frame' src='http://127.0.0.1:{p1}/frame' width='400' height='200'></iframe>"
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let s2 = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = l2.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let body = "<!doctype html><body><div id='oopif-marker'>ready</div></body>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{p1}/")}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // The frame starts inside the page's own process.
+    assert_success(
+        &execute_command(
+            &json!({"id": "3", "action": "wait", "selector": "#frame", "state": "attached", "timeout": 5000}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "4", "action": "frame", "selector": "#frame"}),
+            &mut state,
+        )
+        .await,
+    );
+    let frame_id = state.active_frame_id.clone().expect("a selected frame id");
+    assert!(
+        !state.iframe_sessions.contains_key(&frame_id),
+        "the fixture must start in-process: {:?}",
+        state.iframe_sessions
+    );
+
+    // The marker only exists in the document the frame navigates to, and that
+    // document loads out of process, so matching it means the wait followed the
+    // frame across the navigation.
+    assert_success(
+        &execute_command(
+            &json!({
+                "id": "5",
+                "action": "wait",
+                "function": "document.querySelector('#oopif-marker') !== null",
+                "timeout": 10000
+            }),
+            &mut state,
+        )
+        .await,
+    );
+    assert!(
+        state.iframe_sessions.contains_key(&frame_id),
+        "the wait must re-resolve to the frame's own target: {:?}",
+        state.iframe_sessions
+    );
+    let text = execute_command(
+        &json!({"id": "6", "action": "gettext", "selector": "#oopif-marker"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&text);
+    assert_eq!(get_data(&text)["text"], "ready");
+
+    assert_success(&execute_command(&json!({"id": "7", "action": "mainframe"}), &mut state).await);
+    assert_success(&execute_command(&json!({"id": "8", "action": "close"}), &mut state).await);
+    s1.abort();
+    s2.abort();
+}
+
 // wait --load on a page that already finished loading must resolve
 // immediately instead of waiting for a Page.loadEventFired that will never
 // come (the common case after a click that triggers an SPA navigation).
@@ -23162,13 +23432,13 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     .await;
     assert_success(&resp);
 
-    let page = concat!(
-        "data:text/html,<html><body>",
-        "<input id='name' aria-label='Name' />",
-        "<a href='data:text/html,click-popup' target='_blank'>Open tab</a>",
-        "<script>setTimeout(() => window.open('data:text/html,timer-popup'), 400)</script>",
-        "</body></html>"
-    );
+    let (page, server) = start_raw_http_server(html_response(concat!(
+        "<!doctype html><input id='name' aria-label='Name'>",
+        "<a href='/click-popup' target='_blank'>Open tab</a>",
+        "<script>document.querySelector('#name').addEventListener('input', ",
+        "() => window.open('/background-popup'), {once: true})</script>"
+    )))
+    .await;
     let resp = execute_command(
         &json!({ "id": "2", "action": "navigate", "url": page }),
         &mut state,
@@ -23184,7 +23454,7 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     assert!(snapshot.contains("ref=e2"));
 
     let resp = execute_command(
-        &json!({ "id": "4", "action": "type", "selector": "e1", "text": "hello world", "delay": 100 }),
+        &json!({ "id": "4", "action": "type", "selector": "e1", "text": "hello world" }),
         &mut state,
     )
     .await;
@@ -23198,6 +23468,13 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     let resp = execute_command(&json!({ "id": "5", "action": "url" }), &mut state).await;
     assert_success(&resp);
     assert_eq!(get_data(&resp)["url"], initial_url);
+    state
+        .browser
+        .as_ref()
+        .unwrap()
+        .bring_to_front()
+        .await
+        .unwrap();
 
     let resp = execute_command(
         &json!({ "id": "6", "action": "click", "selector": "e2" }),
@@ -23207,7 +23484,7 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     assert_success(&resp);
     let resp = execute_command(&json!({ "id": "7", "action": "url" }), &mut state).await;
     assert_success(&resp);
-    assert_ne!(get_data(&resp)["url"], initial_url);
+    assert_eq!(get_data(&resp)["url"], format!("{page}/click-popup"));
 
     let resp = execute_command(
         &json!({ "id": "8", "action": "click", "selector": "e1" }),
@@ -23215,9 +23492,11 @@ async fn e2e_discovered_popup_following_resets_old_refs() {
     )
     .await;
     assert_eq!(resp["success"], false);
+    assert_eq!(resp["error"], "Unknown ref: e1");
 
     let resp = execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await;
     assert_success(&resp);
+    server.abort();
 }
 
 // SCRATCH (finding #3): explicit agent commands must still end up active
@@ -32816,7 +33095,10 @@ async fn run_poppy_join_with_options(
     allowed_domains: Option<&[&str]>,
 ) -> Value {
     let mut state = DaemonState::new();
-    let mut launch = json!({ "id": "1", "action": "launch", "headless": true });
+    let mut launch = json!({
+        "id": "1", "action": "launch", "headless": true,
+        "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+    });
     if let Some(domains) = allowed_domains {
         launch["allowedDomains"] = json!(domains);
     }
@@ -33298,7 +33580,10 @@ async fn e2e_poppy_guard_fetch_rejects_like_native_fetch() {
 
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -33463,7 +33748,10 @@ async fn e2e_poppy_join_landing_scripts_run_unguarded_while_the_endpoint_stays_g
 
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -33748,7 +34036,10 @@ async fn e2e_poppy_join_refuses_ignore_https_errors_and_external_proxy() {
     // Both settings are refused before discovery, so no endpoint has to exist.
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -33970,8 +34261,101 @@ async fn e2e_poppy_join_blocks_websocket_with_allowed_domains() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore]
+async fn e2e_poppy_refuses_ordinary_webrtc_session_without_changing_it() {
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(profile.path().join("Default")).unwrap();
+    std::fs::write(
+        profile.path().join("Default/Preferences"),
+        json!({
+            "net": { "network_prediction_options": 2 },
+            "webrtc": { "ip_handling_policy": "default" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let mut state = DaemonState::new();
+    let launched = execute_command(
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "profile": profile.path().to_str().unwrap(),
+            "args": ["--webrtc-ip-handling-policy=default"],
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&launched);
+
+    let refused = execute_command(
+        &json!({
+            "id": "2", "action": "poppy_join",
+            "url": "http://127.0.0.1:1/", "authorizer": "true",
+        }),
+        &mut state,
+    )
+    .await;
+    assert_error_code(&refused, "join_failed");
+    assert!(refused["error"]
+        .as_str()
+        .unwrap()
+        .contains("WebRTC UDP confinement"));
+    assert!(
+        state.browser.is_some(),
+        "admission must leave the ordinary browser alive"
+    );
+    let probe = execute_command(
+        &json!({
+            "id": "3", "action": "evaluate",
+            "script": format!(r#"(async () => {{
+                const pc = new RTCPeerConnection({{
+                    iceServers: [{{urls: 'stun:127.0.0.1:{port}'}}]
+                }});
+                pc.createDataChannel('probe');
+                await pc.setLocalDescription(await pc.createOffer());
+                await new Promise(resolve => setTimeout(resolve, 1500));
+                pc.close();
+                return true;
+            }})()"#),
+        }),
+        &mut state,
+    )
+    .await;
+    let mut packet = [0u8; 2048];
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        udp.recv_from(&mut packet),
+    )
+    .await;
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&probe);
+    assert!(
+        matches!(received, Ok(Ok(_))),
+        "ordinary WebRTC must retain direct UDP"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore]
 async fn e2e_poppy_join_restores_constructors_on_landing_page() {
     let _public = PublicAddressForTest::set("::1".parse().unwrap());
+
+    // Persistent profiles skip preference seeding. Preloading is disabled, but
+    // WebRTC is explicitly unrestricted and no allowed-domains list is set.
+    let profile = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(profile.path().join("Default")).unwrap();
+    std::fs::write(
+        profile.path().join("Default/Preferences"),
+        json!({
+            "net": { "network_prediction_options": 2 },
+            "webrtc": { "ip_handling_policy": "default" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp_port = udp.local_addr().unwrap().port();
 
     let ws_listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let ws_addr = ws_listener.local_addr().unwrap();
@@ -33991,7 +34375,11 @@ async fn e2e_poppy_join_restores_constructors_on_landing_page() {
 
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "profile": profile.path().to_str().unwrap(),
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -34019,7 +34407,12 @@ async fn e2e_poppy_join_restores_constructors_on_landing_page() {
                 ws.onopen = () => {{ ws.close(); resolve(true); }};
                 ws.onerror = () => reject(new Error('ws error'));
             }});
-            const pc = new RTCPeerConnection();
+            const pc = new RTCPeerConnection({{
+                iceServers: [{{ urls: 'stun:127.0.0.1:{udp_port}' }}],
+            }});
+            pc.createDataChannel('probe');
+            await pc.setLocalDescription(await pc.createOffer());
+            await new Promise(resolve => setTimeout(resolve, 1500));
             pc.close();
             const workerOk = await new Promise((resolve, reject) => {{
                 const blob = new Blob(['postMessage("ok")'], {{ type: 'application/javascript' }});
@@ -34036,11 +34429,18 @@ async fn e2e_poppy_join_restores_constructors_on_landing_page() {
     )
     .await;
 
+    let mut packet = [0u8; 2048];
+    let udp_probe = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        udp.recv_from(&mut packet),
+    )
+    .await;
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
     site.abort();
     ws_server.abort();
 
     assert_success(&eval_resp);
+    assert!(udp_probe.is_err(), "native WebRTC sent non-proxied UDP");
     assert_eq!(
         get_data(&eval_resp)["result"]["wsOpen"],
         true,
@@ -34083,7 +34483,10 @@ async fn e2e_poppy_join_binding_flood_does_not_hang_subsequent_commands() {
 
     let mut state = DaemonState::new();
     let resp = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -34122,7 +34525,10 @@ async fn e2e_poppy_join_binding_flood_does_not_hang_subsequent_commands() {
     let relink = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         execute_command(
-            &json!({ "id": "3", "action": "launch", "headless": true }),
+            &json!({
+                "id": "3", "action": "launch", "headless": true,
+                "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+            }),
             &mut state,
         ),
     )
@@ -34203,7 +34609,10 @@ async fn e2e_poppy_join_closes_stalled_failed_page_fail_closed() {
 
     let mut state = DaemonState::new();
     let launch = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -34255,7 +34664,10 @@ async fn e2e_poppy_join_failed_join_closes_the_browser_and_clears_the_guard() {
 
     let mut state = DaemonState::new();
     let launch = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -34316,7 +34728,10 @@ async fn e2e_poppy_join_refuses_external_cdp_browser() {
     // Launch a separate Chrome instance to simulate an external --cdp browser.
     let mut external = DaemonState::new();
     let ext_launch = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut external,
     )
     .await;
@@ -34414,7 +34829,10 @@ async fn e2e_poppy_join_blocks_and_cleans_service_worker_on_failed_join() {
 
     let mut state = DaemonState::new();
     let launch = execute_command(
-        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &json!({
+            "id": "1", "action": "launch", "headless": true,
+            "args": ["--webrtc-ip-handling-policy=disable_non_proxied_udp"],
+        }),
         &mut state,
     )
     .await;
@@ -35490,6 +35908,7 @@ fn scroll_test_environment() -> (EnvGuard<'static>, tempfile::TempDir) {
         "AGENT_BROWSER_PROVIDER",
         "AGENT_BROWSER_ENGINE",
         "AGENT_BROWSER_PIN_TAB",
+        "AGENT_BROWSER_TEST_CDP_TIMEOUT_MS",
     ]);
     let dir = tempfile::tempdir().unwrap();
     guard.set("AGENT_BROWSER_SOCKET_DIR", dir.path().to_str().unwrap());
@@ -36645,7 +37064,8 @@ async fn e2e_click_navigating_mid_scroll_gives_no_warning() {
 #[tokio::test]
 #[ignore]
 async fn e2e_endless_scroll_loop_warns_after_cap_without_wedge() {
-    let (_env, _dir) = scroll_test_environment();
+    let (env, _dir) = scroll_test_environment();
+    env.remove("AGENT_BROWSER_TEST_CDP_TIMEOUT_MS");
     let mut state = DaemonState::new();
     assert_success(
         &execute_command(
